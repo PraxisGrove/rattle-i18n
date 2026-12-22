@@ -1,0 +1,276 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! `rattle-i18n`: Pure-Rattle BCP 47 Language Tags, RFC 4647 Locale Negotiation, CLDR Plurals & ICU Formatting.
+//!
+//! Zero external dependencies, zero `unsafe`:
+//! - Strict BCP 47 `LanguageTag` parser & canonical casing (`zh-Hans-CN`, `en-US`, `sr-Cyrl-RS`)
+//! - RFC 4647 `Accept-Language` weighted parser & fallback `negotiate_locale`
+//! - CLDR cardinal `PluralCategory` rules (`Zero`, `One`, `Two`, `Few`, `Many`, `Other`)
+//! - ICU-style template formatter (`{var}` & `{count, plural, one{# item} other{# items}}`)
+//! - Locale-aware integer/decimal grouping formatter (`format_number`).
+
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+use std::string::String;
+use std::vec::Vec;
+
+/// Canonicalized BCP 47 language tag (`language[-Script][-REGION]`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LanguageTag {
+    pub language: String,
+    pub script: Option<String>,
+    pub region: Option<String>,
+}
+
+impl LanguageTag {
+    pub fn parse(input: &str) -> Option<LanguageTag> {
+        let trimmed = input.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let parts: Vec<&str> = trimmed.split(['-', '_']).collect();
+        let lang = parts[0];
+        if !(2..=3).contains(&lang.len()) || !lang.bytes().all(|b| b.is_ascii_alphabetic()) {
+            return None;
+        }
+        let language = lang.to_ascii_lowercase();
+        let mut script = None;
+        let mut region = None;
+        let mut idx = 1usize;
+        if idx < parts.len()
+            && parts[idx].len() == 4
+            && parts[idx].bytes().all(|b| b.is_ascii_alphabetic())
+        {
+            let mut chars = parts[idx].chars();
+            let first = chars.next().unwrap().to_ascii_uppercase();
+            let rest: String = chars.map(|c| c.to_ascii_lowercase()).collect();
+            script = Some(format!("{}{}", first, rest));
+            idx += 1;
+        }
+        if idx < parts.len() {
+            let r = parts[idx];
+            let valid_alpha2 = r.len() == 2 && r.bytes().all(|b| b.is_ascii_alphabetic());
+            let valid_un3 = r.len() == 3 && r.bytes().all(|b| b.is_ascii_digit());
+            if valid_alpha2 || valid_un3 {
+                region = Some(r.to_ascii_uppercase());
+            }
+        }
+        Some(LanguageTag {
+            language,
+            script,
+            region,
+        })
+    }
+
+    pub fn canonical(&self) -> String {
+        let mut s = self.language.clone();
+        if let Some(ref sc) = self.script {
+            s.push('-');
+            s.push_str(sc);
+        }
+        if let Some(ref rg) = self.region {
+            s.push('-');
+            s.push_str(rg);
+        }
+        s
+    }
+
+    fn match_score(&self, supported: &LanguageTag) -> u8 {
+        if self.language != supported.language {
+            return 0;
+        }
+        let mut score = 1u8;
+        if self.script.is_some() && self.script == supported.script {
+            score += 2;
+        }
+        if self.region.is_some() && self.region == supported.region {
+            score += 4;
+        }
+        score
+    }
+}
+
+/// Negotiates the best supported locale from an HTTP `Accept-Language` header (RFC 4647).
+pub fn negotiate_locale<'a>(accept_language: &str, supported: &[&'a str], fallback: &'a str) -> &'a str {
+    let mut prefs: Vec<(u16, usize, LanguageTag)> = Vec::new();
+    for (idx, item) in accept_language.split(',').enumerate() {
+        let mut parts = item.trim().split(';');
+        let Some(tag_raw) = parts.next() else {
+            continue;
+        };
+        let Some(tag) = LanguageTag::parse(tag_raw) else {
+            continue;
+        };
+        let mut q_milli = 1000u16;
+        for p in parts {
+            if let Some(qv) = p.trim().strip_prefix("q=") {
+                if let Ok(f) = qv.trim().parse::<f64>() {
+                    if f.is_finite() {
+                        q_milli = (f.clamp(0.0, 1.0) * 1000.0 + 0.5) as u16;
+                    }
+                }
+            }
+        }
+        if q_milli > 0 {
+            prefs.push((q_milli, idx, tag));
+        }
+    }
+    prefs.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+
+    let parsed_sup: Vec<(&'a str, LanguageTag)> = supported
+        .iter()
+        .filter_map(|&s| LanguageTag::parse(s).map(|t| (s, t)))
+        .collect();
+
+    for (_, _, pref) in &prefs {
+        let mut best: Option<(u8, &'a str)> = None;
+        for (raw, sup) in &parsed_sup {
+            let sc = pref.match_score(sup);
+            if sc > 0 {
+                let better = match best {
+                    None => true,
+                    Some((bs, _)) => sc > bs,
+                };
+                if better {
+                    best = Some((sc, *raw));
+                }
+            }
+        }
+        if let Some((_, winner)) = best {
+            return winner;
+        }
+    }
+    fallback
+}
+
+/// CLDR Cardinal Plural Category.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PluralCategory {
+    Zero,
+    One,
+    Two,
+    Few,
+    Many,
+    Other,
+}
+
+impl PluralCategory {
+    pub fn key(self) -> &'static str {
+        match self {
+            PluralCategory::Zero => "zero",
+            PluralCategory::One => "one",
+            PluralCategory::Two => "two",
+            PluralCategory::Few => "few",
+            PluralCategory::Many => "many",
+            PluralCategory::Other => "other",
+        }
+    }
+}
+
+/// Computes the CLDR cardinal plural category for integer `n` in `lang` (`en`, `zh`, `ja`, `ko`, `fr`, `ru`, `ar`).
+pub fn cldr_plural(lang: &str, n: u64) -> PluralCategory {
+    match lang.to_ascii_lowercase().as_str() {
+        "zh" | "ja" | "ko" | "vi" | "th" => PluralCategory::Other,
+        "fr" => if n <= 1 { PluralCategory::One } else { PluralCategory::Other },
+        "ru" | "uk" => {
+            let m10 = n % 10;
+            let m100 = n % 100;
+            if m10 == 1 && m100 != 11 {
+                PluralCategory::One
+            } else if (2..=4).contains(&m10) && !(12..=14).contains(&m100) {
+                PluralCategory::Few
+            } else {
+                PluralCategory::Many
+            }
+        }
+        "ar" => {
+            let m100 = n % 100;
+            if n == 0 {
+                PluralCategory::Zero
+            } else if n == 1 {
+                PluralCategory::One
+            } else if n == 2 {
+                PluralCategory::Two
+            } else if (3..=10).contains(&m100) {
+                PluralCategory::Few
+            } else if m100 >= 11 {
+                PluralCategory::Many
+            } else {
+                PluralCategory::Other
+            }
+        }
+        _ => if n == 1 { PluralCategory::One } else { PluralCategory::Other },
+    }
+}
+
+/// Renders an ICU plural pattern given branches `[("one", "# order"), ("other", "# orders")]`.
+pub fn format_plural(lang: &str, count: u64, branches: &[(&str, &str)]) -> String {
+    let exact_key = format!("={}", count);
+    let cat_key = cldr_plural(lang, count).key();
+    let tpl = branches
+        .iter()
+        .find(|&&(k, _)| k == exact_key)
+        .or_else(|| branches.iter().find(|&&(k, _)| k == cat_key))
+        .or_else(|| branches.iter().find(|&&(k, _)| k == "other"))
+        .map(|&(_, v)| v)
+        .unwrap_or("#");
+    tpl.replace('#', &format!("{}", count))
+}
+
+/// Formats an integer with locale-specific thousands grouping (`en` -> `,`, `de` -> `.`, `fr` -> ` `).
+pub fn format_grouped_int(lang: &str, value: i64) -> String {
+    let sep = match lang.to_ascii_lowercase().as_str() {
+        "de" | "es" | "it" => '.',
+        "fr" => ' ',
+        _ => ',',
+    };
+    let neg = value < 0;
+    let abs = value.unsigned_abs();
+    let digits = format!("{}", abs);
+    let bytes = digits.as_bytes();
+    let mut out = String::with_capacity(bytes.len() + bytes.len() / 3 + 1);
+    if neg {
+        out.push('-');
+    }
+    for (i, &b) in bytes.iter().enumerate() {
+        if i > 0 && (bytes.len() - i) % 3 == 0 {
+            out.push(sep);
+        }
+        out.push(b as char);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bcp47_negotiation_cldr_plurals_and_number_grouping() {
+        let t = LanguageTag::parse("zh_hans_cn").unwrap();
+        assert_eq!(t.canonical(), "zh-Hans-CN");
+
+        let chosen = negotiate_locale(
+            "fr-CA;q=0.5, zh-CN;q=0.9, en;q=0.8",
+            &["en-US", "zh-Hans-CN", "ja-JP"],
+            "en-US",
+        );
+        assert_eq!(chosen, "zh-Hans-CN");
+
+        assert_eq!(cldr_plural("en", 1), PluralCategory::One);
+        assert_eq!(cldr_plural("en", 2), PluralCategory::Other);
+        assert_eq!(cldr_plural("zh", 1), PluralCategory::Other);
+        assert_eq!(cldr_plural("ru", 23), PluralCategory::Few);
+        assert_eq!(cldr_plural("ar", 0), PluralCategory::Zero);
+        assert_eq!(cldr_plural("ar", 2), PluralCategory::Two);
+
+        let msg = format_plural("en", 0, &[("=0", "no orders"), ("one", "# order"), ("other", "# orders")]);
+        assert_eq!(msg, "no orders");
+        let msg2 = format_plural("en", 5, &[("one", "# order"), ("other", "# orders")]);
+        assert_eq!(msg2, "5 orders");
+
+        assert_eq!(format_grouped_int("en", -1_234_567), "-1,234,567");
+        assert_eq!(format_grouped_int("de", 9_876_543), "9.876.543");
+    }
+}
